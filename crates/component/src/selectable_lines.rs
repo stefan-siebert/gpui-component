@@ -20,7 +20,10 @@
 //! with the mouse goes on under Shift and the arrows. The owner routes the
 //! keys (its view decides which keys are the caret's) and says when the
 //! caret shows ([`LinesSelection::set_caret_shown`]: while it has the
-//! keyboard).
+//! keyboard). The owner scrolls a moved caret's line into view; its column
+//! the layer brings into view itself, in a list that scrolls across
+//! (`ListHorizontalSizingBehavior::Unconstrained`): only the painted line
+//! knows where the caret's character is.
 //!
 //! Use: keep one [`LinesSelection`] per view in its state and give it the
 //! lines with [`LinesSelection::set_source`]. Wrap the list in
@@ -33,7 +36,7 @@ use gpui::{
     AnyElement, App, Bounds, Element, ElementId, GlobalElementId, HighlightStyle, Hitbox,
     HitboxBehavior, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollHandle, SharedString, StyledText,
-    TextLayout, Window, fill, px, size,
+    TextLayout, Window, fill, point, px, size,
 };
 use gpui_base::{
     TextSelection, TextSelectionContentKey, TextSelectionHandle, TextSelectionRegistration,
@@ -327,6 +330,10 @@ struct Caret {
     goal: Option<usize>,
     /// Drawn: the owner's view has the keyboard.
     shown: bool,
+    /// Moved by the owner since the last frame: the layer scrolls its
+    /// column into view (`SelectableLinesLayer::reveal_caret`). A press
+    /// does not set it — the mouse is where the caret went.
+    reveal: bool,
 }
 
 /// The selection of one virtualized list of lines. Cheap to clone: the
@@ -431,6 +438,7 @@ impl LinesSelection {
         caret.at = place;
         caret.anchor = None;
         caret.goal = None;
+        caret.reveal = true;
         drop(caret);
         self.handle.set_local_selection(false, cx);
     }
@@ -471,6 +479,7 @@ impl LinesSelection {
         caret.at = to;
         caret.anchor = anchor;
         caret.goal = goal;
+        caret.reveal = true;
         drop(caret);
         self.handle
             .set_local_selection(anchor.is_some_and(|anchor| anchor != to), cx);
@@ -712,6 +721,42 @@ pub struct SelectableLinesLayer {
     selection: LinesSelection,
 }
 
+impl SelectableLinesLayer {
+    /// Scroll a caret the owner moved across into view, two line heights
+    /// from either edge, once its line is painted (`prepaint` of the
+    /// rows). The new offset shows from the next frame on; a list that
+    /// does not scroll across has no room to move and stays as it is.
+    fn reveal_caret(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &App) {
+        if !std::mem::take(&mut self.selection.caret.borrow_mut().reveal) {
+            return;
+        }
+        let caret = self.selection.caret(cx);
+        let geometry = self.selection.geometry.borrow();
+        let Some(run) = geometry.runs.iter().find(|run| run.line == caret.line) else {
+            return;
+        };
+        let index = floor_char_boundary(&run.text, caret.offset.min(run.text.len()));
+        let Some(position) = run.layout.position_for_index(index) else {
+            return;
+        };
+        let margin = run.layout.line_height() * 2.;
+        let shift = if position.x < bounds.left() + margin {
+            bounds.left() + margin - position.x
+        } else if position.x > bounds.right() - margin {
+            bounds.right() - margin - position.x
+        } else {
+            return;
+        };
+        let current = self.scroll.offset();
+        let furthest = -self.scroll.max_offset().x.abs();
+        let x = (current.x + shift).min(px(0.)).max(furthest);
+        if x != current.x {
+            self.scroll.set_offset(point(x, current.y));
+            window.refresh();
+        }
+    }
+}
+
 #[cfg(not(feature = "gpui-fast"))]
 impl IntoElement for SelectableLinesLayer {
     type Element = Self;
@@ -762,6 +807,7 @@ impl Element for SelectableLinesLayer {
         // Behind the rows: whatever they handle themselves comes first.
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         self.child.prepaint(window, cx);
+        self.reveal_caret(bounds, window, cx);
         let offset = self.scroll.offset();
         let text_bounds = {
             let mut geometry = self.selection.geometry.borrow_mut();
@@ -869,7 +915,8 @@ mod tests {
 
     use gpui::{
         Context, IntoElement, Modifiers, MouseButton, ParentElement as _, Render, ScrollHandle,
-        SharedString, Styled as _, TestAppContext, Window, div, point, px, uniform_list,
+        SharedString, Styled as _, TestAppContext, Window, div, point, prelude::FluentBuilder as _,
+        px, uniform_list,
     };
     use gpui_base::{TextSelection, TextSelectionLayer};
 
@@ -983,6 +1030,7 @@ line 01 text"
         selection: LinesSelection,
         lines: Rc<Vec<SharedString>>,
         scroll: gpui::UniformListScrollHandle,
+        across: bool,
     }
 
     impl Render for Lines {
@@ -990,22 +1038,32 @@ line 01 text"
             let lines = self.lines.clone();
             let selection = self.selection.clone();
             let base: ScrollHandle = self.scroll.0.borrow().base_handle.clone();
+            let across = self.across;
             div().size_full().child(TextSelectionLayer).child(
                 div().w(px(300.)).h(px(60.)).child(
                     self.selection.layer(
                         uniform_list("lines", lines.len(), move |range, _, _| {
                             range
                                 .map(|line| {
-                                    div().h(px(20.)).child(selection.line(
-                                        ("line", line),
-                                        line,
-                                        lines[line].clone(),
-                                        Vec::new(),
-                                    ))
+                                    // Across, lines are not wrapped.
+                                    div()
+                                        .h(px(20.))
+                                        .when(across, |row| row.whitespace_nowrap())
+                                        .child(selection.line(
+                                            ("line", line),
+                                            line,
+                                            lines[line].clone(),
+                                            Vec::new(),
+                                        ))
                                 })
                                 .collect()
                         })
                         .track_scroll(&self.scroll)
+                        .when(self.across, |list| {
+                            list.with_horizontal_sizing_behavior(
+                                gpui::ListHorizontalSizingBehavior::Unconstrained,
+                            )
+                        })
                         .size_full(),
                         base,
                     ),
@@ -1015,10 +1073,19 @@ line 01 text"
     }
 
     fn open(cx: &mut TestAppContext) -> (gpui::Entity<Lines>, &mut gpui::VisualTestContext) {
-        cx.update(crate::init);
         let lines: Vec<SharedString> = (0..40)
             .map(|line| SharedString::from(format!("line {line:02} text")))
             .collect();
+        open_lines(cx, lines, false)
+    }
+
+    /// `lines` in a 300 × 60 px list; `across`: one that scrolls across.
+    fn open_lines(
+        cx: &mut TestAppContext,
+        lines: Vec<SharedString>,
+        across: bool,
+    ) -> (gpui::Entity<Lines>, &mut gpui::VisualTestContext) {
+        cx.update(crate::init);
         let lines = Rc::new(lines);
         let (view, cx) = cx.add_window_view(|_, cx| {
             let selection = LinesSelection::new(cx);
@@ -1027,12 +1094,49 @@ line 01 text"
                 selection,
                 lines: lines.clone(),
                 scroll: gpui::UniformListScrollHandle::new(),
+                across,
             }
         });
         cx.update(|window, cx| {
             let _ = window.draw(cx);
         });
         (view, cx)
+    }
+
+    /// A caret the keyboard takes past the right edge of a list that
+    /// scrolls across brings its column into view, and back at the line's
+    /// start the list is back at its left edge.
+    #[gpui::test]
+    fn a_moved_caret_scrolls_its_column_into_view(cx: &mut TestAppContext) {
+        let lines = (0..3)
+            .map(|line| SharedString::from(format!("{line} {}", "wide ".repeat(40))))
+            .collect();
+        let (view, cx) = open_lines(cx, lines, true);
+        let across = |view: &gpui::Entity<Lines>, cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| view.scroll.0.borrow().base_handle.offset().x)
+        };
+        let step =
+            |motion: CaretMotion, view: &gpui::Entity<Lines>, cx: &mut gpui::VisualTestContext| {
+                view.update_in(cx, |view, window, cx| {
+                    view.selection.move_caret(motion, false, window, cx);
+                });
+                // The frame that finds the caret, then the one that shows it.
+                cx.update(|window, cx| {
+                    let _ = window.draw(cx);
+                    let _ = window.draw(cx);
+                });
+            };
+        assert_eq!(across(&view, cx), px(0.));
+
+        step(CaretMotion::LineEnd, &view, cx);
+        assert!(
+            across(&view, cx) < px(0.),
+            "scrolled to the end of the line"
+        );
+
+        step(CaretMotion::LineStart, &view, cx);
+        step(CaretMotion::LineStart, &view, cx);
+        assert_eq!(across(&view, cx), px(0.), "back at the start");
     }
 
     #[test]
