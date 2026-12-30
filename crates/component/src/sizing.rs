@@ -59,14 +59,33 @@ pub(crate) fn platform_control_py_boost() -> Pixels {
 // and an app has one control scale the way it has one theme. A
 // `Size::Size(px)` the caller chose stays as it is.
 
+// In a test build each thread has its own: a test is an app on a thread of its
+// own, and one that changed the scale resized the controls of every test
+// running beside it, between two of their frames.
+
+#[cfg(not(any(test, feature = "test-support")))]
 static CONTROL_SCALE: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static TEST_CONTROL_SCALE: AtomicU32 = const { AtomicU32::new(1.0f32.to_bits()) };
+}
+
+fn with_control_scale<R>(f: impl FnOnce(&AtomicU32) -> R) -> R {
+    #[cfg(not(any(test, feature = "test-support")))]
+    return f(&CONTROL_SCALE);
+    #[cfg(any(test, feature = "test-support"))]
+    return TEST_CONTROL_SCALE.with(f);
+}
 
 /// The control scale [`set_control_scale`] accepts; values outside are clamped.
 pub const CONTROL_SCALE_RANGE: std::ops::RangeInclusive<f32> = 0.5..=3.0;
 
 /// The factor every size tier's geometry is multiplied by, `1.0` by default.
 pub fn control_scale() -> f32 {
-    f32::from_bits(CONTROL_SCALE.load(Ordering::Relaxed))
+    f32::from_bits(with_control_scale(|current| {
+        current.load(Ordering::Relaxed)
+    }))
 }
 
 /// Set the control scale, clamped to [`CONTROL_SCALE_RANGE`] (a value that is
@@ -77,7 +96,7 @@ pub fn set_control_scale(scale: f32, cx: &mut App) {
     } else {
         1.0
     };
-    let previous = CONTROL_SCALE.swap(scale.to_bits(), Ordering::Relaxed);
+    let previous = with_control_scale(|current| current.swap(scale.to_bits(), Ordering::Relaxed));
     if previous != scale.to_bits() {
         cx.refresh_windows();
     }
@@ -470,8 +489,17 @@ impl<T: Styled> StyleSized<T> for T {
 mod tests {
     use gpui::px;
 
-    use super::scaled_by;
+    use super::{control_scale, scaled_by, set_control_scale};
     use crate::Size;
+
+    /// Tests run side by side, one per thread.
+    #[gpui::test]
+    fn a_test_keeps_its_control_scale_to_itself(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| set_control_scale(1.5, cx));
+        assert_eq!(control_scale(), 1.5);
+        let beside = std::thread::spawn(control_scale).join();
+        assert_eq!(beside.ok(), Some(1.0));
+    }
 
     #[test]
     fn test_size_max_min() {
