@@ -65,8 +65,10 @@ fn default_assets_preserve_the_component_bundle_without_all_lucide_icons() {
         .collect();
     let actual: BTreeSet<_> = Assets.list("icons/").unwrap().into_iter().collect();
     assert_eq!(actual, expected);
-    assert_eq!(actual.len(), 106);
-    assert_eq!(Assets::iter().count(), 106);
+    // Upstream's 106, and the fork's six: `generic_{close,maximize,minimize,restore}`
+    // for the Linux title bar, `cloud` and `cloud-download`.
+    assert_eq!(actual.len(), 112);
+    assert_eq!(Assets::iter().count(), 112);
     assert!(Assets::get("icons/search.svg").is_some());
     assert!(Assets::get("icons/accessibility.svg").is_none());
     for path in actual {

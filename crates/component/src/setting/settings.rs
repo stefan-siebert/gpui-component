@@ -1023,10 +1023,7 @@ mod layout_tests {
 
 #[cfg(test)]
 mod nav_tests {
-    use std::{
-        cell::{Cell, RefCell},
-        rc::Rc,
-    };
+    use std::{cell::RefCell, rc::Rc};
 
     use gpui::{
         Context, KeyDownEvent, KeyUpEvent, Keystroke, Render, TestAppContext, VisualTestContext,
