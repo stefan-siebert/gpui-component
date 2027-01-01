@@ -382,6 +382,7 @@ Confirmed by grep in Elane `src/` and `crates/` (2026-10-21):
 | `TableState::set_outlined_row`, `ListItem::{selection_muted, outlined}`, `Tab::focus_ring_shown`, `selectable_lines::{LinesSelection, LineSource, LinePoint, CaretMotion}` | `plugin_dialog/{views,renderer}.rs` |
 | `TextView::image_source` | `help_window.rs` |
 | `CommandItem::{description, key_context}`, `Command::dispatch_actions` | `command_palette.rs` |
+| `InputBaseState::edit_in_place` (several edits as one undo step; cursor, selection and scroll stay) | `editor_window.rs`, trimming line ends on save |
 | Behavioural: single-line Up/Down propagate; settings keyboard nav; table auto-width/colspan; resizable proportional rescale | file panels, dialogs, settings, splitter |
 
 ---

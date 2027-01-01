@@ -1388,6 +1388,67 @@ impl<M: InputModeKind> InputBaseState<M> {
         cx.notify();
     }
 
+    /// Change the text in several places while the user is at work in it —
+    /// trimming line ends on save, say.
+    ///
+    /// `edits` are `(byte range of the current text, replacement)` pairs, in any
+    /// order and disjoint. They are one undo step. Every cursor and selection
+    /// stays on the text it was on, moved by what changed before it; one inside
+    /// a replaced range goes to the end of the replacement at most. The view
+    /// does not scroll, unlike with [`Self::replace_all`].
+    pub fn edit_in_place(
+        &mut self,
+        edits: &[(Range<usize>, String)],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if edits.is_empty() {
+            return;
+        }
+        let mut ascending: Vec<(Range<usize>, usize)> = edits
+            .iter()
+            .map(|(range, text)| (range.clone(), text.len()))
+            .collect();
+        ascending.sort_by_key(|(range, _)| range.start);
+        let moved = |offset: usize| {
+            let mut shift = 0isize;
+            for (range, new_len) in &ascending {
+                if offset <= range.start {
+                    break;
+                }
+                if offset < range.end {
+                    let inside = (offset - range.start).min(*new_len);
+                    return range.start.saturating_add_signed(shift) + inside;
+                }
+                shift += *new_len as isize - range.len() as isize;
+            }
+            offset.saturating_add_signed(shift)
+        };
+
+        let before: Vec<CursorSelection> = self.selections.iter().copied().collect();
+        let after: Vec<CursorSelection> = before
+            .iter()
+            .map(|selection| CursorSelection {
+                start: moved(selection.start),
+                end: moved(selection.end),
+                column_anchor: None,
+                ..*selection
+            })
+            .collect();
+
+        self.with_edits_allowed(|this| {
+            this.undo_manager.begin_transaction();
+            this.replace_text_in_ranges(edits, window, cx);
+            this.selections.replace_all(after);
+            this.selections.merge_overlapping();
+            let after = this.selections.iter().copied().collect();
+            this.undo_manager.record_selections(before, after);
+            this.undo_manager.commit_transaction();
+        });
+        self.update_preferred_column();
+        cx.notify();
+    }
+
     /// Perform `f` with the user-facing edit restrictions lifted.
     ///
     /// The `disabled` and `readonly` modes only reject the changes made by the
@@ -9393,6 +9454,58 @@ mod tests {
                 // One redo re-applies all edits.
                 s.redo(&Redo, window, cx);
                 assert_eq!(s.value(), "X bbb Y");
+            });
+        });
+    }
+
+    /// Edits made while the user is at work leave them where they are: the
+    /// selection keeps its text and direction, and one undo takes all of it
+    /// back, with what was typed before still undoable.
+    #[gpui::test]
+    fn test_edit_in_place_keeps_selection_and_history(cx: &mut TestAppContext) {
+        let input_view = InputView::build_textarea(cx, |state| state.default_value("a  \nbb \ncc"));
+        let mut cx = VisualTestContext::from_window(input_view.window_handle.into(), cx);
+        let input = input_view.input;
+
+        cx.update(|window, cx| {
+            input.update(cx, |s, cx| {
+                s.set_selected_range(10..10, cx);
+                s.insert("!", window, cx);
+                assert_eq!(s.value(), "a  \nbb \ncc!");
+                let typed = s.undo_manager.undo_count();
+
+                // "bb", caret at its start.
+                s.set_selected_range_with_direction(4..6, true, cx);
+                let trims = [(6..7, String::new()), (1..3, String::new())];
+                s.edit_in_place(&trims, window, cx);
+                assert_eq!(s.value(), "a\nbb\ncc!");
+                assert_eq!(s.selected_value(), "bb");
+                assert!(s.is_selection_reversed());
+                assert_eq!(s.undo_manager.undo_count(), typed + 1);
+
+                s.undo(&Undo, window, cx);
+                assert_eq!(s.value(), "a  \nbb \ncc!");
+                assert_eq!(s.selected_value(), "bb");
+                s.redo(&Redo, window, cx);
+                assert_eq!(s.value(), "a\nbb\ncc!");
+                s.undo(&Undo, window, cx);
+                s.undo(&Undo, window, cx);
+                assert_eq!(s.value(), "a  \nbb \ncc", "typing is undone too");
+
+                // A caret in what goes ends where it was; nothing to do adds
+                // no undo step.
+                s.set_selected_range(2..2, cx);
+                s.edit_in_place(&[(1..3, String::new())], window, cx);
+                assert_eq!(s.selected_range(), 1..1);
+                let steps = s.undo_manager.undo_count();
+                s.edit_in_place(&[], window, cx);
+                assert_eq!(s.undo_manager.undo_count(), steps);
+
+                // Growing text pushes what follows along.
+                s.set_selected_range(2..4, cx);
+                assert_eq!(s.selected_value(), "bb");
+                s.edit_in_place(&[(0..1, "long".into())], window, cx);
+                assert_eq!(s.selected_value(), "bb");
             });
         });
     }
